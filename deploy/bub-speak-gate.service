@@ -1,0 +1,20 @@
+# /etc/systemd/system/bub-speak-gate.service
+# 假设：运行用户 bub，代码在 /home/bub/app，工作目录（persona.txt 所在）为 /home/bub/bot。
+# 只运行一个实例：预约和冷却保存在进程内，多副本会互相冲突。
+[Unit]
+Description=Bub QQ gateway with speak gate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bub
+WorkingDirectory=/home/bub/bot
+EnvironmentFile=/etc/bub-speak-gate.env
+ExecStart=/home/bub/app/.venv/bin/bub --workspace /home/bub/bot gateway
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

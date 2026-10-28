@@ -4,6 +4,8 @@
 
 ## 安装与启动
 
+VPS 上用 systemd 部署的完整步骤见 [deploy/README.md](deploy/README.md)。
+
 需要 Python 3.12+、uv、QQ 开放平台的官方 Bot 和对应群的接入权限。在解压后的项目目录执行：
 
 ```bash
