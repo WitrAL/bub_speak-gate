@@ -16,7 +16,7 @@ sudo useradd -m -s /bin/bash bub
 sudo -iu bub
 
 curl -LsSf https://astral.sh/uv/install.sh | sh
-git clone https://github.com/<你的账号>/bub-speak-gate.git ~/app   # 私有仓库需配置 deploy key
+git clone git@github.com:WitrAL/bub_speak-gate.git ~/app   # 私有仓库需配置 deploy key；公开仓库可用 https 地址
 mkdir -p ~/bot
 cd ~/app
 ~/.local/bin/uv venv --python 3.12
