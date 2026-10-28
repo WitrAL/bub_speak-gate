@@ -27,6 +27,16 @@ class ViorantError(RuntimeError):
     pass
 
 
+class _Unauthorized(Exception):
+    pass
+
+
+def _check(response: httpx.Response) -> None:
+    if response.status_code == 401:
+        raise _Unauthorized
+    response.raise_for_status()
+
+
 def _expiry(data: dict[str, Any]) -> float:
     return time.time() + float(data.get("expires_in") or 3600)
 
@@ -141,12 +151,12 @@ class ViorantMCP:
                 },
             }
             response = await self._post(message, token)
-            response.raise_for_status()
+            _check(response)
             result = self._result(response, message["id"])
             self.protocol = result.get("protocolVersion", PROTOCOL_VERSION)
             self.session = response.headers.get("mcp-session-id", "")
             notified = await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, token)
-            notified.raise_for_status()
+            _check(notified)
 
     @staticmethod
     def _result(response: httpx.Response, request_id: int) -> dict[str, Any]:
@@ -162,19 +172,21 @@ class ViorantMCP:
             self.http = httpx.AsyncClient(timeout=self.timeout)
         token = await self.tokens.access_token(self.http)
         for attempt in range(2):
-            if self.session is None:
-                await self._initialize(token)
-            message = {"jsonrpc": "2.0", "id": next(self.ids), "method": method, "params": params}
-            response = await self._post(message, token)
-            if attempt == 0 and response.status_code == 401:
+            try:
+                if self.session is None:
+                    await self._initialize(token)
+                message = {"jsonrpc": "2.0", "id": next(self.ids), "method": method, "params": params}
+                response = await self._post(message, token)
+                if attempt == 0 and response.status_code == 404 and self.session:
+                    self.session = None
+                    continue
+                _check(response)
+                return self._result(response, message["id"])
+            except _Unauthorized:
+                if attempt:
+                    break
                 token = await self.tokens.access_token(self.http, stale=token)
-                continue
-            if attempt == 0 and response.status_code == 404 and self.session:
-                self.session = None
-                continue
-            response.raise_for_status()
-            return self._result(response, message["id"])
-        raise ViorantError("Viorant MCP request failed after re-authentication")
+        raise ViorantError("Viorant MCP request failed; if this persists, run `bub-speak-gate-viorant login`")
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self.request("tools/call", {"name": name, "arguments": arguments})

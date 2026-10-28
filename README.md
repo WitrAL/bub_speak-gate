@@ -35,7 +35,9 @@ export BUB_QQ_APPID BUB_QQ_SECRET TYPESAFE_API_KEY DEEPSEEK_API_KEY
 .venv/bin/bub gateway
 ```
 
-密钥只从环境变量读取；不要放入 YAML、人设、源码或日志。Bub 会加载工作目录的 `.env`，因此实际部署也可由进程管理器注入环境变量。不要启用 SDK 的请求正文调试日志。当前插件配置没有 key 字段，传入未知字段会报错。DeepSeek 主模型读取 `DEEPSEEK_API_KEY` 或 `BUB_DEEPSEEK_API_KEY`，维护摘要使用相同两种环境变量。Jev 使用官方 Python SDK 的 `TYPESAFE_API_KEY`，无需 OpenRouter。
+密钥只从环境变量读取；不要放入 YAML、人设、源码或日志。Bub 会加载工作目录的 `.env`，因此实际部署也可由进程管理器注入环境变量。不要启用 SDK 的请求正文调试日志。当前插件配置没有 key 字段，传入未知字段会报错。DeepSeek 主模型读取 `DEEPSEEK_API_KEY` 或 `BUB_DEEPSEEK_API_KEY`；维护摘要读取 `summary_api_key_env` 指定的变量（及其 `BUB_` 前缀形式），默认同为 `DEEPSEEK_API_KEY`。Jev 默认使用官方 Python SDK 的 `TYPESAFE_API_KEY`。
+
+**中转与 Viorant**：主模型换中转时，在 `providers` 里加一个 OpenAI 兼容的 provider，key 放 `<PROVIDER>_API_KEY`；摘要同步设置 `summary_api_base`、`summary_api_key_env`、`summary_model`。Jev 也可用 [Viorant](https://docs.viorant.ai/connectors/jev.md) 托管的 MCP 服务（`jev_backend: viorant`）：先以运行用户执行一次 `bub-speak-gate-viorant login`（OAuth，token 存在 `viorant_token_path`，权限 600，自动续期），`bub-speak-gate-viorant tools` 可检查连通。Viorant 下 Choice 与 Score 是两次并发的工具调用，计费按两次的输入 token 之和；单次往返约 2 秒，`jev_timeout_seconds` 建议 8。
 
 配置中使用 `deepseek:deepseek-v4-flash`、OpenAI chat 格式和 `thinking.type: disabled`，同时设 `reasoning_effort: none`；HTTP mock 集成测试验证这两个开关实际进入请求。DeepSeek 官方目前保留 `deepseek-v4-flash` 名称，但服务端已把它路由到更新的 Flash 版本；本包保留你指定的模型 ID，具体服务版本由平台决定，见[官方模型表](https://api-docs.deepseek.com/quick_start/pricing/)。
 
@@ -68,11 +70,16 @@ export BUB_QQ_APPID BUB_QQ_SECRET TYPESAFE_API_KEY DEEPSEEK_API_KEY
 | `cooldown` | `60` | 非直接触发回复的群级冷却秒数；0 关闭时间冷却 |
 | `persona_path` | 空 | 人设 UTF-8 文件，绝对路径或相对工作目录；空时用内置简短人设 |
 | `bot_names` | `[]` | 机器人在 QQ 引用中出现的显示名称列表 |
-| `jev_model` | `jev-latest` | Jev 模型名称，可改为固定版本 |
+| `jev_backend` | `typesafe` | `typesafe` 官方 API；`viorant` 走 Viorant 托管的 MCP |
+| `jev_model` | `jev-latest` | Jev 模型名称，可改为固定版本（仅 `typesafe`） |
+| `viorant_token_path` | `~/.bub/viorant-token.json` | Viorant OAuth token 文件 |
 | `jev_timeout_seconds` | `3` | 整次 Jev 判断的超时，禁用 SDK 自动重试 |
 | `handoff_token_threshold` | `30000` | 当前 anchor 后模型上下文条目的估算 token 上限 |
 | `token_bytes_per_token` | `3` | UTF-8 字节数 / 此值，向上取整；不是官方精确分词器 |
-| `summary_model` | `deepseek-v4-flash` | 阶段交接摘要模型，固定关闭思考 |
+| `summary_api_base` | `https://api.deepseek.com` | 摘要接口（OpenAI 兼容，须 https） |
+| `summary_api_key_env` | `DEEPSEEK_API_KEY` | 摘要 key 所在的环境变量名 |
+| `summary_model` | `deepseek-v4-flash` | 阶段交接摘要模型 |
+| `summary_extra_body` | `{thinking: {type: disabled}}` | 附加到摘要请求的字段，默认关闭思考 |
 | `summary_timeout_seconds` | `60` | 完整摘要调用超时 |
 | `summary_max_tokens` | `1500` | 摘要输出上限；截断结果不生成 anchor |
 | `handoff_retry_seconds` | `60` | 摘要失败后最小重试间隔 |

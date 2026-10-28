@@ -32,10 +32,13 @@ speakgate:
   cooldown: 60
   persona_path: persona.txt
   bot_names: ["小布"]
+  jev_backend: typesafe   # or viorant: Jev via Viorant MCP, see deploy/README.md
   jev_model: jev-latest
   jev_timeout_seconds: 3
   handoff_token_threshold: 30000
   token_bytes_per_token: 3
+  summary_api_base: https://api.deepseek.com
+  summary_api_key_env: DEEPSEEK_API_KEY
   summary_model: deepseek-v4-flash
   summary_timeout_seconds: 60
   summary_max_tokens: 1500

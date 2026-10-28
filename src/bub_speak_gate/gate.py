@@ -12,7 +12,7 @@ from bub.core.tape import TapeEntry
 from bub_qq.outbound.send_flow import is_no_reply
 
 from .config import SpeakGateConfig
-from .jev import JevClient
+from .jev import jev_client
 from .maintenance import Summarizer
 from .messages import estimate_tokens, group_messages, jev_message, quote_to_bot, text_parts
 
@@ -77,7 +77,7 @@ async def current_phase(tape) -> tuple[Any, list[dict[str, Any]]]:
 class SpeakGate:
     def __init__(self, config=None, jev=None, summarizer=None, clock=time.time):
         self.config = config or SpeakGateConfig()
-        self.jev = jev or JevClient()
+        self.jev = jev or jev_client(self.config)
         self.summarizer = summarizer or Summarizer()
         self.clock = clock
         self.groups: dict[str, GroupState] = {}
@@ -97,6 +97,8 @@ class SpeakGate:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if close := getattr(self.jev, "aclose", None):
+            await close()
 
     def step_started(self, event: StepStarted) -> None:
         if not is_group(event.state):

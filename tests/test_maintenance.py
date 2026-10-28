@@ -40,6 +40,34 @@ async def test_summary_wire_and_truncated_result(monkeypatch, finish_reason):
     assert json.loads(seen[0]["messages"][1]["content"]) == entries
 
 
+async def test_summary_relay_endpoint_and_key_env(monkeypatch):
+    monkeypatch.setenv("BUB_RELAY_API_KEY", "relay-key")
+    original = httpx.AsyncClient
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        body = {"choices": [{"message": {"content": "摘要"}, "finish_reason": "stop"}], "usage": {}}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(
+        maintenance.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    config = SpeakGateConfig(
+        summary_api_base="https://relay.example/v1/",
+        summary_api_key_env="RELAY_API_KEY",
+        summary_model="deepseek-flash",
+        summary_extra_body={},
+    )
+    assert (await maintenance.Summarizer().summarize([], config))[0] == "摘要"
+    assert str(seen[0].url) == "https://relay.example/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer relay-key"
+    body = json.loads(seen[0].content)
+    assert body["model"] == "deepseek-flash" and "thinking" not in body
+
+
 async def test_missing_key_does_not_send_summary(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("BUB_DEEPSEEK_API_KEY", raising=False)

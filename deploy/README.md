@@ -5,7 +5,7 @@
 ## 0. 准备
 
 - QQ 开放平台：官方 Bot 的 AppID、Secret；开通群聊能力，接收方式选 WebSocket；后台若有 IP 白名单，加入 VPS 公网 IP。
-- `TYPESAFE_API_KEY`、`DEEPSEEK_API_KEY`。
+- `TYPESAFE_API_KEY`、`DEEPSEEK_API_KEY`；或改用中转站 key 与 Viorant 托管的 Jev，见下文“中转与 Viorant”。
 - VPS 能访问 GitHub：依赖从固定的 git 提交安装。
 
 ## 中国大陆 VPS 额外注意
@@ -24,6 +24,33 @@
   default = true
   ```
 - **Jev 超时**：经代理的往返约 1 秒，`jev_timeout_seconds` 默认 3 秒。若决策中 `jev_timeout` 频繁出现，适当调大。
+
+## 中转与 Viorant
+
+主模型和摘要走 OpenAI 兼容中转、Jev 走 Viorant 时，`~/.bub/config.yml` 的相关部分（以 `nloli` 为例）：
+
+```yaml
+model: nloli:deepseek-flash
+providers:
+  nloli:
+    type: openai
+    api_base: https://chatapi.nloli.xyz/v1
+speakgate:
+  jev_backend: viorant
+  jev_timeout_seconds: 8
+  summary_api_base: https://chatapi.nloli.xyz/v1
+  summary_api_key_env: NLOLI_API_KEY
+  summary_model: deepseek-flash
+```
+
+env 文件填 `NLOLI_API_KEY`，`TYPESAFE_API_KEY`、`DEEPSEEK_API_KEY` 留空。Viorant 登录一次：
+
+```bash
+sudo -iu bub /home/bub/app/.venv/bin/bub-speak-gate-viorant login   # 按提示在浏览器授权，粘贴跳转地址
+sudo -iu bub /home/bub/app/.venv/bin/bub-speak-gate-viorant tools   # 能列出 jev_choice 即可
+```
+
+中转站在国外时保持走代理（不加入 `NO_PROXY`）。中转是否转发 `thinking` 参数要实测：响应 usage 里没有 `reasoning_tokens` 即已关闭。
 
 ## 1. 获取代码并安装
 
