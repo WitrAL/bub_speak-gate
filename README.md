@@ -74,6 +74,7 @@ export BUB_QQ_APPID BUB_QQ_SECRET TYPESAFE_API_KEY DEEPSEEK_API_KEY
 | `summary_timeout_seconds` | `60` | 完整摘要调用超时 |
 | `summary_max_tokens` | `1500` | 摘要输出上限；截断结果不生成 anchor |
 | `handoff_retry_seconds` | `60` | 摘要失败后最小重试间隔 |
+| `reservation_timeout_seconds` | `600` | 主动插话预约的最长占用秒数；超时视为失效 |
 | `jev_input_usd_per_million` | `0.042` | Jev 输入估价；输出免费 |
 | `main_input_usd_per_million` | `0.30` | Flash 未命中缓存输入估价 |
 | `main_cached_input_usd_per_million` | `0.006` | Flash 命中缓存输入估价 |
@@ -96,7 +97,7 @@ Score 只记录用于分析，不额外添加 score 截断阈值。Jev Score API
 3. 非直接触发先检查群冷却，否则把人设与最近 N 条完整文本交给 Jev，在一个 `system_one` 请求中同时提 Choice 和 Score。state 含 `sender_name`、`was_mentioned`，不发送附件签名 URL。
 4. 高置信 `silent` 返回 `LLMCallDecision.finish("<no_reply/>")`。其他选择、低置信、超时、异常均放行；冷却限制优先于一般 fail-open，直接触发不受冷却限制。
 5. Bub 在 `ChatFinished` 将本轮原始输入写入 tape，包括被截断的输入；正常关闭运行后合并 fork。这是源码的实际顺序，不能假设钩子前本轮消息已经落盘。插件没有提前写入/删除/替换输入，避免重复和 fork 冲突。
-6. 每群一个异步锁和运行中的预约，防止并发轮次同时主动插话。生成非空且非 `<no_reply/>` 的最终文本后，在 `RunFinished` 记录冷却时间；沉默、报错、取消释放预约。冷却时间可从 tape 跨重启恢复。
+6. 每群一个异步锁和运行中的预约，防止并发轮次同时主动插话；被预约挡下的决策原因为 `reserved`。生成非空且非 `<no_reply/>` 的最终文本后，在 `RunFinished` 记录冷却时间；沉默、报错、取消释放预约。若某次运行的 `RunFinished` 始终未到，预约在 `reservation_timeout_seconds` 后失效，避免该群永久无法主动插话；代价是极端情况下旧运行仍在进行时新轮次也可能插话。冷却时间在每个群首次决策时从 tape 恢复一次，可跨重启。工具续轮若没有新的 QQ 消息，直接沿用本轮决定，不读取 tape。
 7. 已放行的同一工具循环不再重复问 Jev；期间流入的新 steering 消息仍单独记录决策事件，原因为 `ongoing_turn`，继续已有轮次，避免截断未完成的工具调用。新消息中有 @／机器人引用仍标记为直接触发。
 
 每次决策追加 `speak_gate.decision`，字段包括：`choice`、`confidence`、`score`、`allowed`、`jev_ms`、`reason`、`direct`、`message_count`、`message_ids`、`jev_usage`、`jev_model`、`decision_id`、`turn_id`。直接触发、冷却和 Jev 失败没有真实模型分数，`confidence`、`score` 为 `null`，不伪造数值。事件 `context=False`，不把审计内容塞回模型上下文。
@@ -105,9 +106,11 @@ Score 只记录用于分析，不额外添加 score 截断阈值。Jev Score API
 
 ## 自动 handoff
 
-本轮用户/助手/工具消息全部记录完毕后，估算当前 anchor 之后进入模型上下文的条目 token；超过 30k 时，用一次独立的 DeepSeek 非思考请求写“本阶段讨论的话题和关键结论”，调用原生 `Tape.handoff(name=..., state={"summary": ...})`。
+本轮用户/助手/工具消息全部记录完毕后，在 `RunFinished` 估算当前 anchor 之后进入模型上下文的条目 token；超过 30k 时，记录快照（当前 anchor 名称和阶段条目数），在**后台**用一次独立的 DeepSeek 非思考请求写“本阶段讨论的话题和关键结论”。Bub 要等 `RunFinished` 处理完才结束本轮，同一会话的新消息在此期间排队，所以摘要不能在这里同步等待。
 
-摘要请求包含完整阶段条目和上一 anchor 的交接信息，不做截断、抽取压缩、滚动有损缓存或删除旧记录。新的 anchor 改变下次加载范围；全部原始 tape 仍可通过 `tape.search` 找回，Jev 的最近 N 条也跨 anchor 读取。摘要失败/超时/输出截断保持原 anchor，下次达到重试间隔再试，不创建空摘要。维护摘要可能发生在被判沉默的轮次结束后，它不会发到 QQ，费用单独统计。
+摘要完成后，在该群下一轮开始、调用模型之前，调用原生 `Tape.handoff(name=..., state={"summary": ...})`。快照之后才记录的条目（摘要进行期间结束的轮次）不在摘要里，原样放进 state 的 `carried_over`，新 anchor 不会越过它们；若期间出现了别的 anchor，摘要作废并记 `StaleSnapshot`。Bub 的默认上下文从最后一个 anchor **之后**开始，anchor 条目本身不进模型上下文，因此紧随 anchor 再追加一条与 Bub 渲染格式相同的助手消息，模型才能看到摘要。
+
+摘要请求包含完整阶段条目和上一 anchor 的交接信息，不做截断、抽取压缩、滚动有损缓存或删除旧记录。新的 anchor 改变下次加载范围；全部原始 tape 仍可通过 `tape.search` 找回，Jev 的最近 N 条也跨 anchor 读取。摘要失败/超时/输出截断保持原 anchor，下次达到重试间隔再试，不创建空摘要。维护摘要可能发生在被判沉默的轮次结束后，它不会发到 QQ，费用单独统计：成功和失败的请求都记 `speak_gate.summary_call`（`success` 区分）；截断的输出已计费，带上供应商返回的 usage；超时等拿不到 usage 的失败记空 usage，计入“缺少 usage”；没有发出请求的失败（如缺少密钥）只记 `speak_gate.summary_error`。摘要结果在下一轮写入 tape，若进程在此之前退出，这次摘要及其费用记录会丢失。
 
 ## 统计最近 24 小时
 
@@ -119,7 +122,7 @@ Score 只记录用于分析，不额外添加 score 截断阈值。Jev Score API
   --tape-dir ~/.bub/tapes --tape WORKSPACE_HASH__SESSION_HASH --hours 24
 ```
 
-读取 Bub FileTapeStore 的事件，输出输入消息数、按消息数加权的拦截率、放行批次、实际主模型调用次数、Jev 次数、摘要次数及 USD 估价。默认 UTC 滚动 24 小时，跨群统计；`--tape` 限定一个会话。群管理命令不走 LLM，不计入门控消息数。其他 store 后端可直接调用 `report(store, config)`，传入兼容的同步 Bub TapeStore。
+读取 Bub FileTapeStore 的事件，输出输入消息数、按消息数加权的拦截率、放行批次、实际主模型调用次数、Jev 次数、摘要次数（含失败次数）及 USD 估价。默认 UTC 滚动 24 小时，跨群统计；`--tape` 限定一个会话。群管理命令不走 LLM，不计入门控消息数。其他 store 后端可直接调用 `report(store, config)`，传入兼容的同步 Bub TapeStore。
 
 默认估价取核对时的峰时 Flash 单价及 Jev 输入单价，是保守估算，不追踪节假日/峰谷变化。缓存 token 依赖供应商返回；没有 usage 的超时/异常不会伪造零成本，报告会显示缺失次数。Bub 对取消或未消费完的流不触发 `after_llm_call`，这些请求不计入“已完成/已失败调用”计数；若进程被强杀，未合并的 fork 也不能由插件保证恢复。精确结算对照供应商账单。价格来源：[TypeSafe](https://docs.typesafe.ai/models)、[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/)。
 
@@ -132,7 +135,7 @@ Score 只记录用于分析，不额外添加 score 截断阈值。Jev Score API
 .venv/bin/python -m build
 ```
 
-测试不调用真实 QQ/Jev/DeepSeek。覆盖 @ 放行、引用放行、高置信沉默、低置信放行、真实异步超时、错误放行、群冷却/并发/重启、沉默释放冷却、合并批次、工具续轮、跨 anchor 最近消息、无损 handoff、摘要失败、环境覆盖和 24 小时费用统计。集成测试用真实 Bub Agent、hook runtime、fork tape 与 TypeSafe SDK，只 mock HTTP，验证截断输入最终存在于 tape、下一轮可见以及关闭思考的请求参数。
+测试不调用真实 QQ/Jev/DeepSeek。覆盖 @ 放行、引用放行、高置信沉默、低置信放行、真实异步超时、错误放行、群冷却/并发/重启、沉默释放冷却、合并批次、工具续轮、跨 anchor 最近消息、无损 handoff、摘要失败、后台摘要不阻塞群、摘要期间新条目带过 anchor、摘要对模型可见、过期预约、失败摘要计费、环境覆盖和 24 小时费用统计。集成测试用真实 Bub Agent、hook runtime、fork tape 与 TypeSafe SDK，只 mock HTTP，验证截断输入最终存在于 tape、下一轮可见、交接后的请求带有摘要，以及关闭思考的请求参数。
 
 ## 假设与实机验收
 

@@ -40,6 +40,7 @@ speakgate:
   summary_timeout_seconds: 60
   summary_max_tokens: 1500
   handoff_retry_seconds: 60
+  reservation_timeout_seconds: 600
   # USD / 1M tokens; configurable conservative peak-rate estimate, not an invoice.
   jev_input_usd_per_million: 0.042
   main_input_usd_per_million: 0.30

@@ -6,8 +6,9 @@ from bub.core.events import LLMCallResult, RunFinished
 from bub.core.tape import TapeEntry
 from conftest import payload, request
 
-from bub_speak_gate.gate import TURN_KEY
+from bub_speak_gate.gate import GroupState
 from bub_speak_gate.jev import Verdict
+from bub_speak_gate.maintenance import SummaryError
 
 
 async def finish(h, state, text="收到", status="ok"):
@@ -179,21 +180,28 @@ async def test_last_n_across_anchor_and_no_historical_mention_bypass(harness):
     assert sent["recent_messages"][-1]["was_mentioned"] is False
 
 
+async def handoff(h, group):
+    await h.gate.start_handoff(h.tape, group)
+    if group.handoff is not None:
+        await asyncio.wait_for(asyncio.shield(group.handoff), 1)
+    await h.gate.finish_handoff(h.tape, group)
+
+
 async def test_handoff_preserves_all_entries_and_summary(harness):
     h = harness
     h.gate.config.handoff_token_threshold = 1
     await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "old original"}))
     before = await h.tape.search(h.tape.query())
-    state = h.state()
-    key = state[TURN_KEY].group_key
-    from bub_speak_gate.gate import GroupState
-
-    await h.gate.handoff(h.tape, h.gate.groups.setdefault(key, GroupState()))
+    await handoff(h, GroupState())
     after = await h.tape.search(h.tape.query())
     assert after[: len(before)] == before
-    assert (await h.tape.anchors())[-1].state["summary"].startswith("话题")
+    state = (await h.tape.anchors())[-1].state
+    assert state["summary"].startswith("话题") and "carried_over" not in state
+    # The summary must reach the model: Bub's context excludes the anchor entry itself.
+    assert "话题：Python" in str(await h.tape.read_messages())
     assert await h.tape.search(h.tape.query().query("old original"))
     assert h.summarizer.summarize.await_args.args[0][-1]["payload"]["content"] == "old original"
+    assert (await h.events("speak_gate.summary_call"))[0]["success"] is True
 
 
 async def test_handoff_failure_keeps_anchor_and_retries_later(harness):
@@ -201,16 +209,123 @@ async def test_handoff_failure_keeps_anchor_and_retries_later(harness):
     h.gate.config.handoff_token_threshold = 1
     h.summarizer.summarize.side_effect = TimeoutError()
     await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "original"}))
-    from bub_speak_gate.gate import GroupState
-
     group = GroupState()
-    await h.gate.handoff(h.tape, group)
-    await h.gate.handoff(h.tape, group)
+    await handoff(h, group)
+    await handoff(h, group)
     assert len(await h.tape.anchors()) == 1
     h.summarizer.summarize.assert_awaited_once()
     h.now[0] += 61
-    await h.gate.handoff(h.tape, group)
+    await handoff(h, group)
     assert h.summarizer.summarize.await_count == 2
+    # A timed-out request may have been billed: counted, with usage unknown.
+    calls = await h.events("speak_gate.summary_call")
+    assert [c["success"] for c in calls] == [False, False] and calls[0]["usage"] == {}
+
+
+async def test_truncated_summary_records_billed_usage(harness):
+    h = harness
+    h.gate.config.handoff_token_threshold = 1
+    usage = {"prompt_tokens": 900, "completion_tokens": 1500}
+    h.summarizer.summarize.side_effect = SummaryError("Incomplete handoff summary", usage=usage)
+    await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "original"}))
+    await handoff(h, GroupState())
+    assert (await h.events("speak_gate.summary_call")) == [{"usage": usage, "success": False}]
+    assert len(await h.tape.anchors()) == 1
+
+
+async def test_unsent_summary_is_not_counted_as_call(harness):
+    h = harness
+    h.gate.config.handoff_token_threshold = 1
+    h.summarizer.summarize.side_effect = SummaryError("no key", sent=False)
+    await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "original"}))
+    await handoff(h, GroupState())
+    assert not await h.events("speak_gate.summary_call")
+    assert (await h.events("speak_gate.summary_error"))[0]["error_type"] == "SummaryError"
+
+
+async def test_run_finished_does_not_wait_for_summary(harness):
+    h = harness
+    h.gate.config.handoff_token_threshold = 1
+    release = asyncio.Event()
+
+    async def slow(*args):
+        await release.wait()
+        return "话题：慢摘要。", {}
+
+    h.summarizer.summarize.side_effect = slow
+    await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "original"}))
+    state = h.state()
+    await h.gate.before(request(payload(mentioned=True)), state)
+    await asyncio.wait_for(finish(h, state), 1)
+    group = next(iter(h.gate.groups.values()))
+    assert group.handoff is not None and not group.handoff.done()
+    # The next turn is not held up by the running summary either.
+    assert await asyncio.wait_for(h.gate.before(request(payload("m2", mentioned=True)), h.state()), 1) is None
+    assert len(await h.tape.anchors()) == 1
+    release.set()
+    await group.handoff
+    await h.gate.before(request(payload("m3", mentioned=True)), h.state())
+    assert (await h.tape.anchors())[-1].state["summary"] == "话题：慢摘要。"
+
+
+async def test_entries_recorded_during_summary_are_carried_past_anchor(harness):
+    h = harness
+    h.gate.config.handoff_token_threshold = 1
+    await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "summarized"}))
+    group = GroupState()
+    await h.gate.start_handoff(h.tape, group)
+    await group.handoff
+    late = TapeEntry.message({"role": "user", "content": "arrived during summary"})
+    await h.tape.store.append(h.tape.name, late)
+    await h.gate.finish_handoff(h.tape, group)
+    state = (await h.tape.anchors())[-1].state
+    assert state["carried_over"] == [{"kind": "message", "payload": late.payload}]
+    assert "arrived during summary" in str(await h.tape.read_messages())
+
+
+async def test_summary_of_superseded_phase_is_discarded(harness):
+    h = harness
+    h.gate.config.handoff_token_threshold = 1
+    await h.tape.store.append(h.tape.name, TapeEntry.message({"role": "user", "content": "original"}))
+    group = GroupState()
+    await h.gate.start_handoff(h.tape, group)
+    await group.handoff
+    await h.tape.handoff(name="manual", state={})
+    await h.gate.finish_handoff(h.tape, group)
+    assert [a.name for a in await h.tape.anchors()][-1] == "manual"
+    assert (await h.events("speak_gate.summary_error"))[0]["error_type"] == "StaleSnapshot"
+    assert (await h.events("speak_gate.summary_call"))[0]["success"] is True
+
+
+async def test_stale_reservation_expires(harness):
+    h = harness
+    await h.gate.before(request(payload()), h.state())  # admitted; its RunFinished never arrives
+    assert await h.gate.before(request(payload("m2")), h.state()) is not None
+    assert (await h.events())[-1]["reason"] == "reserved"
+    h.now[0] += h.gate.config.reservation_timeout_seconds
+    assert await h.gate.before(request(payload("m3")), h.state()) is None
+
+
+async def test_tool_continuation_does_not_read_tape(harness, monkeypatch):
+    h = harness
+    state = h.state()
+    req = request(payload())
+    await h.gate.before(req, state)
+    fetches = []
+    original = h.store.fetch_all
+    monkeypatch.setattr(h.store, "fetch_all", lambda query: fetches.append(query) or original(query))
+    assert await h.gate.before(req, state) is None
+    assert fetches == []
+
+
+async def test_cooldown_restored_once_per_group(harness, monkeypatch):
+    h = harness
+    await h.gate.before(request(payload()), h.state())
+    fetches = []
+    original = h.store.fetch_all
+    monkeypatch.setattr(h.store, "fetch_all", lambda query: fetches.append(query) or original(query))
+    await h.gate.before(request(payload("m2", mentioned=True)), h.state())
+    assert "event" not in [k for q in fetches for k in q._kinds]
 
 
 async def test_non_group_is_ignored(harness):

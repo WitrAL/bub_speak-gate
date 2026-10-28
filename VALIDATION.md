@@ -17,3 +17,17 @@ Bub 当前固定提交的构建版本为 `0.5.2.dev33+ga3f62c23d`；bub-qq 会�
 
 真实环境待验证：QQ 机器人后台和群授权、全部消息实际推送、引用 payload/显示名、中文群聊 Jev 判断效果、DeepSeek 模型权限和服务端别名、QQ 投递结果、实际账单。假设及边界详见 README。
 
+## 2026-10-28 修复复验
+
+Windows 11，Python 3.13（本机未安装 3.12），同一组 `upstream-overrides.txt` 固定源码。未调用真实 QQ、Jev、DeepSeek。
+
+- `pytest -q`：47 passed。
+- `ruff check .`：All checks passed；`ruff format --check .`：16 files already formatted。
+
+修复内容：
+
+- 摘要改为后台执行，下一轮开始时写入 anchor；快照之后的条目放入 `carried_over`，期间出现其他 anchor 则作废。此前摘要在 `RunFinished` 中同步等待，会让同群消息排队最长 `summary_timeout_seconds`。
+- 此前 anchor 的 state 不进入模型上下文（Bub 默认上下文从最后一个 anchor 之后开始），交接后模型看不到摘要。现在 anchor 之后追加一条同格式的助手消息，集成测试验证交接后的真实请求包含摘要。
+- 主动插话预约增加 `reservation_timeout_seconds` 期限，被预约挡下的决策原因记为 `reserved`。上方第一节提到的“60 秒到期”测试验证的是冷却，不是预约。
+- 工具续轮没有新消息时不读取 tape；冷却时间每群只从 tape 恢复一次；读取历史时只取 `message` 条目；交接判断只读取最后一个 anchor 之后的条目。
+- 摘要失败也记 `speak_gate.summary_call(success=False)`，截断时带上供应商返回的 usage；未发出请求的失败不计调用。统计增加 `summary_failed_calls`。

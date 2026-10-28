@@ -33,8 +33,9 @@ async def test_summary_wire_and_truncated_result(monkeypatch, finish_reason):
         summary, usage = await maintenance.Summarizer().summarize(entries, SpeakGateConfig())
         assert summary == "话题与关键结论" and usage["prompt_tokens"] == 10
     else:
-        with pytest.raises(ValueError, match="Incomplete"):
+        with pytest.raises(maintenance.SummaryError, match="Incomplete") as error:
             await maintenance.Summarizer().summarize(entries, SpeakGateConfig())
+        assert error.value.sent and error.value.usage == {"prompt_tokens": 10, "completion_tokens": 3}
     assert seen[0]["thinking"] == {"type": "disabled"}
     assert json.loads(seen[0]["messages"][1]["content"]) == entries
 
@@ -42,5 +43,6 @@ async def test_summary_wire_and_truncated_result(monkeypatch, finish_reason):
 async def test_missing_key_does_not_send_summary(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("BUB_DEEPSEEK_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="environment key"):
+    with pytest.raises(maintenance.SummaryError, match="environment key") as error:
         await maintenance.Summarizer().summarize([], SpeakGateConfig())
+    assert not error.value.sent

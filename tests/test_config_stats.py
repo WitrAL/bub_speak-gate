@@ -69,9 +69,11 @@ def test_stats_file_tape_last_24h_and_actual_calls(tmp_path):
     append("speak_gate.llm_call", {"success": True, "usage": {"input_tokens": 1000, "output_tokens": 100}})
     append("speak_gate.llm_call", {"success": True, "usage": {"input_tokens": 1000, "cached_tokens": 500}})
     append("speak_gate.summary_call", {"success": True, "usage": {"prompt_tokens": 1000}})
+    append("speak_gate.summary_call", {"success": False, "usage": {}})  # timed out; billing unknown
     append("run", {"usage": {"input_tokens": 99999999}})  # never double-count Bub run event
     result = report(store, SpeakGateConfig(), now=now)
     assert result["messages"] == 4 and result["block_rate"] == 0.75
     assert result["allowed_batches"] == 1 and result["main_model_calls"] == 2
     assert result["estimated_usd"]["total"] == pytest.approx(0.000915)
-    assert result["summary_calls"] == 1 and result["usage_missing_calls"] == 0
+    assert result["summary_calls"] == 2 and result["summary_failed_calls"] == 1
+    assert result["usage_missing_calls"] == 1

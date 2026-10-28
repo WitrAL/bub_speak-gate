@@ -62,6 +62,7 @@ def report(store, config: SpeakGateConfig, now=None, hours=24, tape_name=None) -
         "main_model_errors": sum(not c["success"] for c in calls),
         "jev_calls": sum(d.get("jev_called", False) for d in decisions),
         "summary_calls": len(summaries),
+        "summary_failed_calls": sum(not c.get("success", True) for c in summaries),
         "usage_missing_calls": sum(not c.get("usage") for c in [*calls, *summaries])
         + sum(d.get("jev_called", False) and not d.get("jev_usage") for d in decisions),
         "estimated_usd": {
@@ -98,7 +99,10 @@ def main() -> None:
     print(f"过去 {args.hours:g} 小时：消息 {result['messages']} 条，决策 {result['decision_batches']} 批")
     print(f"拦截 {result['blocked_messages']} 条，拦截率 {result['block_rate']:.2%}")
     print(f"主模型调用 {result['main_model_calls']} 次（错误 {result['main_model_errors']} 次）")
-    print(f"Jev 调用 {result['jev_calls']} 次，handoff 摘要调用 {result['summary_calls']} 次")
+    print(
+        f"Jev 调用 {result['jev_calls']} 次，handoff 摘要调用 {result['summary_calls']} 次"
+        f"（失败 {result['summary_failed_calls']} 次）"
+    )
     costs = result["estimated_usd"]
     print(
         f"估算费用 USD {costs['total']:.6f} "

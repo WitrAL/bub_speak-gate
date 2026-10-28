@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from typing import Any
 from weakref import WeakSet
 
 from bub.core.events import LLMCallDecision, RunFinished, StepStarted
+from bub.core.tape import TapeEntry
 from bub_qq.outbound.send_flow import is_no_reply
 
 from .config import SpeakGateConfig
@@ -15,14 +17,31 @@ from .maintenance import Summarizer
 from .messages import estimate_tokens, group_messages, jev_message, quote_to_bot, text_parts
 
 TURN_KEY = "_speakgate_turn"
+ANCHOR_PREFIX = "speak_gate/"
+CONTEXT_KINDS = {"message", "tool_call", "tool_result"}
+
+
+@dataclass
+class HandoffOutcome:
+    """A finished background summary of a snapshot: ``count`` context entries after anchor ``anchor``."""
+
+    anchor: str | None
+    count: int
+    tokens: int
+    summary: str | None = None
+    usage: dict | None = None
+    error: BaseException | None = None
 
 
 @dataclass
 class GroupState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: str | None = None
+    pending_since: float = 0
     last_spoken: float = 0
+    restored: bool = False
     last_handoff_attempt: float = 0
+    handoff: asyncio.Task | None = None
 
 
 @dataclass
@@ -35,10 +54,24 @@ class Turn:
     direct: bool = False
     reply_produced: bool = False
     last_decision_id: str | None = None
+    started: bool = False
 
 
 def is_group(state: dict) -> bool:
     return isinstance(state.get("qq"), dict) and state["qq"].get("scope") == "group"
+
+
+async def current_phase(tape) -> tuple[Any, list[dict[str, Any]]]:
+    """Return the last anchor and the model-context entries after it, in tape order."""
+    anchors = await tape.anchors(limit=1)
+    # last_anchor() raises on an anchorless tape, and the fork store swallows that as "no entries".
+    entries = await tape.search(tape.query().last_anchor() if anchors else tape.query())
+    phase = [
+        {"kind": e.kind, "payload": e.payload}
+        for e in entries
+        if e.kind in CONTEXT_KINDS and e.meta.get("context") is not False
+    ]
+    return (anchors[-1] if anchors else None), phase
 
 
 class SpeakGate:
@@ -59,6 +92,12 @@ class SpeakGate:
         agent.events.on(RunFinished, self.run_finished)
         self.attached.add(agent)
 
+    async def aclose(self) -> None:
+        tasks = [g.handoff for g in self.groups.values() if g.handoff is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def step_started(self, event: StepStarted) -> None:
         if not is_group(event.state):
             return
@@ -75,37 +114,46 @@ class SpeakGate:
         turn: Turn = state[TURN_KEY]
         tape = turn.tape
         group = state["qq"]["group_openid"]
-        entries = await tape.search(tape.query())
-        history = group_messages((e.payload for e in entries if e.kind == "message"), group)
+        group_state = self.groups.setdefault(turn.group_key, GroupState())
+        if not turn.started:
+            # Turn start: this turn's input is not on the tape yet, and no tool pair is open.
+            turn.started = True
+            await self.finish_handoff(tape, group_state, request.run_id)
         incoming = group_messages(request.messages, group)
+        if {m["message_id"] for m in incoming} <= turn.seen:
+            # Tool continuations must not be re-gated or re-read the tape. No duplicate audit/cost events.
+            return None if turn.allowed is not False else LLMCallDecision.finish("<no_reply/>")
+
+        entries = await tape.search(tape.query().kinds("message"))
+        history = group_messages((e.payload for e in entries), group)
         known = {m["message_id"] for m in history} | turn.seen
         batch = [m for m in incoming if m["message_id"] not in known]
         if not batch:
-            # Tool continuations must not be re-gated. No duplicate audit/cost events.
+            turn.seen.update(m["message_id"] for m in incoming)
             return None if turn.allowed is not False else LLMCallDecision.finish("<no_reply/>")
 
         bot_texts = {
             text.strip()
             for e in entries
-            if e.kind == "message" and e.payload.get("role") == "assistant"
+            if e.payload.get("role") == "assistant"
             for text in text_parts(e.payload.get("content"))
             if text.strip() and text.strip() != "<no_reply/>"
         }
         direct = any(m["was_mentioned"] or quote_to_bot(m, self.config.bot_names, bot_texts) for m in batch)
         recent = {m["message_id"]: m for m in [*history, *incoming]}
         recent_messages = list(recent.values())[-self.config.recent_messages :]
-        group_state = self.groups.setdefault(turn.group_key, GroupState())
         async with group_state.lock:
-            # Recover cooldown after restart, from append-only events even before the last anchor.
-            for entry in entries:
-                if (
-                    entry.kind == "event"
-                    and entry.payload.get("name") == "speak_gate.spoken"
-                    and entry.payload.get("data", {}).get("group_key") == turn.group_key
-                ):
-                    group_state.last_spoken = max(
-                        group_state.last_spoken, entry.payload.get("data", {}).get("timestamp", 0)
-                    )
+            if not group_state.restored:
+                # Recover cooldown after restart, once per group, from append-only events
+                # (even before the last anchor).
+                for entry in await tape.search(tape.query().kinds("event")):
+                    data = entry.payload.get("data", {})
+                    if (
+                        entry.payload.get("name") == "speak_gate.spoken"
+                        and data.get("group_key") == turn.group_key
+                    ):
+                        group_state.last_spoken = max(group_state.last_spoken, data.get("timestamp", 0))
+                group_state.restored = True
             now = self.clock()
             record = {
                 "schema_version": 1,
@@ -125,15 +173,20 @@ class SpeakGate:
                 "direct": direct,
                 "reason": "direct" if direct else "ongoing_turn",
             }
+            # A reservation whose RunFinished never arrived expires, rather than muting the group forever.
+            reserved = (
+                group_state.pending not in (None, turn.id)
+                and now - group_state.pending_since < self.config.reservation_timeout_seconds
+            )
             if direct:
                 turn.direct = True
             elif turn.allowed is True:
                 # New steering messages can arrive within an already admitted tool loop.
                 # Count them, but don't abandon in-flight tools or unfinished answers.
                 pass
-            elif group_state.pending not in (None, turn.id) or (
-                group_state.last_spoken > 0 and now - group_state.last_spoken < self.config.cooldown
-            ):
+            elif reserved:
+                record.update(choice="silent", allowed=False, reason="reserved")
+            elif group_state.last_spoken > 0 and now - group_state.last_spoken < self.config.cooldown:
                 record.update(choice="silent", allowed=False, reason="cooldown")
             else:
                 started = time.perf_counter()
@@ -167,11 +220,12 @@ class SpeakGate:
                 finally:
                     record["jev_ms"] = round((time.perf_counter() - started) * 1000, 3)
             await tape.append_event("speak_gate.decision", record, context=False, run_id=request.run_id)
-            turn.seen.update(record["message_ids"])
+            turn.seen.update(m["message_id"] for m in incoming)
             turn.allowed = record["allowed"]
             turn.last_decision_id = record["decision_id"]
-            if turn.allowed and not turn.direct:
+            if turn.allowed and not turn.direct and group_state.pending != turn.id:
                 group_state.pending = turn.id
+                group_state.pending_since = now
             return None if turn.allowed else LLMCallDecision.finish("<no_reply/>")
 
     async def after(self, request, result, state: dict) -> None:
@@ -214,48 +268,99 @@ class SpeakGate:
             # The recorder already committed every user message (including gated messages)
             # to this fork. RunFinished is before fork merge, and has no pending tool pairs.
             if event.status == "ok":
-                await self.handoff(event.tape, group)
+                await self.start_handoff(event.tape, group)
         finally:
             event.state.pop(TURN_KEY, None)
 
-    async def handoff(self, tape, group: GroupState) -> None:
+    async def start_handoff(self, tape, group: GroupState) -> None:
+        """Snapshot the phase and summarize it in the background.
+
+        Bub awaits RunFinished before the session takes its next message, so the summary call
+        must not run here: it would hold up the whole group for the summary's duration.
+        """
         async with group.lock:
             now = self.clock()
-            if (
+            if group.handoff is not None or (
                 group.last_handoff_attempt
                 and now - group.last_handoff_attempt < self.config.handoff_retry_seconds
             ):
                 return
-            entries = await tape.search(tape.query())
-            anchor = max((i for i, e in enumerate(entries) if e.kind == "anchor"), default=-1)
-            phase = [
-                {"kind": e.kind, "payload": e.payload}
-                for e in entries[anchor + 1 :]
-                if e.kind in {"message", "tool_call", "tool_result"} and e.meta.get("context") is not False
-            ]
+            anchor, phase = await current_phase(tape)
             tokens = estimate_tokens(phase, self.config.token_bytes_per_token)
             if tokens <= self.config.handoff_token_threshold:
                 return
             group.last_handoff_attempt = now
-            if anchor >= 0:
-                phase.insert(0, {"kind": "previous_anchor", "payload": entries[anchor].payload})
-            try:
-                async with asyncio.timeout(self.config.summary_timeout_seconds):
-                    summary, usage = await self.summarizer.summarize(phase, self.config)
-                await tape.append_event(
-                    "speak_gate.summary_call", {"usage": usage, "success": True}, context=False
+            request = list(phase)
+            if anchor is not None and not anchor.name.startswith(ANCHOR_PREFIX):
+                # Our own anchors are followed by their state as a context message, already in the phase.
+                request.insert(
+                    0, {"kind": "previous_anchor", "payload": {"name": anchor.name, "state": anchor.state}}
                 )
-                await tape.handoff(
-                    name=f"speak_gate/{uuid.uuid4().hex}",
-                    state={
-                        "summary": summary,
-                        "retrieval": "旧内容保留原始 tape；用 tape.search 找回。",
-                        "estimated_phase_tokens": tokens,
-                    },
-                )
-                group.last_handoff_attempt = 0
-            except Exception as exc:
+            group.handoff = asyncio.create_task(
+                self.summarize(request, HandoffOutcome(anchor and anchor.name, len(phase), tokens))
+            )
+
+    async def summarize(self, request: list[dict[str, Any]], outcome: HandoffOutcome) -> HandoffOutcome:
+        try:
+            async with asyncio.timeout(self.config.summary_timeout_seconds):
+                outcome.summary, outcome.usage = await self.summarizer.summarize(request, self.config)
+        except Exception as exc:
+            outcome.error = exc
+        return outcome
+
+    async def finish_handoff(self, tape, group: GroupState, run_id: str | None = None) -> None:
+        """Write a finished summary as an anchor, at the start of a later turn."""
+        async with group.lock:
+            task = group.handoff
+            if task is None or not task.done():
+                return
+            group.handoff = None
+            if task.cancelled():
+                return
+            outcome: HandoffOutcome = task.result()
+            exc = outcome.error
+            if exc is not None:
                 # Failed summaries never create a replacement/empty anchor or discard history.
+                if getattr(exc, "sent", True):
+                    # The request may have been billed; usage is unknown unless the provider returned it.
+                    await tape.append_event(
+                        "speak_gate.summary_call",
+                        {"usage": getattr(exc, "usage", None) or {}, "success": False},
+                        context=False,
+                        run_id=run_id,
+                    )
                 await tape.append_event(
-                    "speak_gate.summary_error", {"error_type": type(exc).__name__}, context=False
+                    "speak_gate.summary_error",
+                    {"error_type": type(exc).__name__},
+                    context=False,
+                    run_id=run_id,
                 )
+                return
+            await tape.append_event(
+                "speak_gate.summary_call",
+                {"usage": outcome.usage, "success": True},
+                context=False,
+                run_id=run_id,
+            )
+            anchor, phase = await current_phase(tape)
+            if (anchor and anchor.name) != outcome.anchor or len(phase) < outcome.count:
+                # Another anchor, or a tape that no longer extends the snapshot: the summary is stale.
+                await tape.append_event(
+                    "speak_gate.summary_error", {"error_type": "StaleSnapshot"}, context=False, run_id=run_id
+                )
+                return
+            state = {
+                "summary": outcome.summary,
+                "retrieval": "旧内容保留原始 tape；用 tape.search 找回。",
+                "estimated_phase_tokens": outcome.tokens,
+            }
+            if carried := phase[outcome.count :]:
+                # Entries recorded while the summary ran are not in it; keep them verbatim past the anchor.
+                state["carried_over"] = carried
+            name = f"{ANCHOR_PREFIX}{uuid.uuid4().hex}"
+            await tape.handoff(name=name, state=state)
+            # Bub's context starts AFTER the last anchor, so the anchor's state alone never reaches the
+            # model. Restate it as the phase's first message, in the format Bub renders anchors with.
+            content = f"[Anchor created: {name}]: {json.dumps(state, ensure_ascii=False)}"
+            await tape.store.append(tape.name, TapeEntry.message({"role": "assistant", "content": content}))
+            group.last_handoff_attempt = 0

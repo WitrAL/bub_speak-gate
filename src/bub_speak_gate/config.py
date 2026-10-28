@@ -24,6 +24,7 @@ class SpeakGateConfig(bub.Settings):
     summary_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     summary_max_tokens: int = Field(default=1500, ge=128)
     handoff_retry_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
+    reservation_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     jev_input_usd_per_million: float = Field(default=0.042, ge=0, allow_inf_nan=False)
     main_input_usd_per_million: float = Field(default=0.30, ge=0, allow_inf_nan=False)
     main_cached_input_usd_per_million: float = Field(default=0.006, ge=0, allow_inf_nan=False)

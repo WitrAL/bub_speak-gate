@@ -1,3 +1,4 @@
+import json
 import os
 from typing import Any
 
@@ -6,13 +7,20 @@ import httpx
 from .config import SpeakGateConfig
 
 
+class SummaryError(ValueError):
+    """A failed summary; ``usage`` is set when the provider billed the request."""
+
+    def __init__(self, message: str, *, usage: dict | None = None, sent: bool = True) -> None:
+        super().__init__(message)
+        self.usage = usage
+        self.sent = sent
+
+
 class Summarizer:
     async def summarize(self, entries: list[dict[str, Any]], config: SpeakGateConfig) -> tuple[str, dict]:
-        import json
-
         key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BUB_DEEPSEEK_API_KEY")
         if not key:
-            raise ValueError("DeepSeek environment key is required")
+            raise SummaryError("DeepSeek environment key is required", sent=False)
         # Fixed official endpoint: never forward credentials to a URL supplied in group text/config.
         async with httpx.AsyncClient(timeout=config.summary_timeout_seconds) as client:
             response = await client.post(
@@ -38,7 +46,8 @@ class Summarizer:
             response.raise_for_status()
             data = response.json()
         choice = data["choices"][0]
-        text = choice["message"].get("content", "").strip()
+        text = (choice["message"].get("content") or "").strip()
         if not text or choice.get("finish_reason") != "stop":
-            raise ValueError("Incomplete handoff summary")
+            # A truncated answer is still billed; keep its usage for the stats.
+            raise SummaryError("Incomplete handoff summary", usage=data.get("usage") or {})
         return text, data.get("usage", {})

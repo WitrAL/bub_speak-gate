@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,9 +63,15 @@ async def test_real_bub_hook_fork_tape_and_provider(monkeypatch, force_handoff):
         assert len(users) == 1 and "blocked" in str(users[0].payload)
         decisions = [e for e in entries if e.payload.get("name") == "speak_gate.decision"]
         assert len(decisions) == 1 and not decisions[0].payload["data"]["allowed"]
-        if force_handoff:
-            assert len(await agent.tape("test").anchors()) == 2
+        # The summary runs in the background; RunFinished must not wait for it.
+        tasks = [g.handoff for g in gate.groups.values() if g.handoff is not None]
+        assert len(tasks) == int(force_handoff)
+        await asyncio.gather(*tasks)
+        assert len(await agent.tape("test").anchors()) == 1
         await run(payload("mention", mentioned=True))
+        if force_handoff:
+            anchors = await agent.tape("test").anchors()
+            assert len(anchors) == 2 and "carried_over" not in anchors[-1].state
         assert len(requests) == 1
         assert jev.decide.await_count == 1
         if not force_handoff:
@@ -72,6 +79,10 @@ async def test_real_bub_hook_fork_tape_and_provider(monkeypatch, force_handoff):
         assert await agent.tape("test").search(agent.tape("test").query().query("blocked"))
         all_entries = await agent.tape("test").search(agent.tape("test").query())
         assert len([e for e in all_entries if e.payload.get("name") == "speak_gate.llm_call"]) == 1
+        if force_handoff:
+            # Context after the new anchor carries the summary to the model.
+            await run(payload("mention2", mentioned=True))
+            assert "讨论了 asyncio。" in json.dumps(requests[-1]["messages"], ensure_ascii=False)
     await http.aclose()
 
 

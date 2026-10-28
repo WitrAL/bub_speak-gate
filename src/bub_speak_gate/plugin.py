@@ -40,8 +40,11 @@ async def provide_lifespan():
     # Lifespan errors abort gateway startup; interception-hook exceptions are fail-open in Bub.
     validate_runtime()
     validate_qq(bub.ensure_config(QQConfig))
-    gate()
-    yield
+    service = gate()
+    try:
+        yield
+    finally:
+        await service.aclose()
 
 
 @hookimpl
