@@ -18,17 +18,17 @@ class SummaryError(ValueError):
 
 class Summarizer:
     async def summarize(self, entries: list[dict[str, Any]], config: SpeakGateConfig) -> tuple[str, dict]:
-        key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BUB_DEEPSEEK_API_KEY")
+        name = config.summary_api_key_env
+        key = os.environ.get(name) or os.environ.get(f"BUB_{name}")
         if not key:
-            raise SummaryError("DeepSeek environment key is required", sent=False)
-        # Fixed official endpoint: never forward credentials to a URL supplied in group text/config.
+            raise SummaryError(f"{name} environment key is required", sent=False)
         async with httpx.AsyncClient(timeout=config.summary_timeout_seconds) as client:
             response = await client.post(
-                "https://api.deepseek.com/chat/completions",
+                config.summary_api_base.rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
+                    **config.summary_extra_body,
                     "model": config.summary_model,
-                    "thinking": {"type": "disabled"},
                     "max_tokens": config.summary_max_tokens,
                     "messages": [
                         {

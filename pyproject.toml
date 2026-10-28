@@ -21,6 +21,7 @@ speak_gate = "bub_speak_gate.plugin"
 
 [project.scripts]
 bub-speak-gate-stats = "bub_speak_gate.stats:main"
+bub-speak-gate-viorant = "bub_speak_gate.viorant:main"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.11", "build>=1.2"]

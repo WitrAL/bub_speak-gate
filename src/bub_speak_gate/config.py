@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any, Literal
 
 import bub
 from pydantic import Field
@@ -16,11 +17,17 @@ class SpeakGateConfig(bub.Settings):
     cooldown: float = Field(default=60, ge=0, allow_inf_nan=False)
     persona_path: str = ""
     bot_names: list[str] = Field(default_factory=list)
+    jev_backend: Literal["typesafe", "viorant"] = "typesafe"
     jev_model: str = "jev-latest"
     jev_timeout_seconds: float = Field(default=3, gt=0, allow_inf_nan=False)
+    viorant_token_path: str = "~/.bub/viorant-token.json"
     handoff_token_threshold: int = Field(default=30_000, ge=1)
     token_bytes_per_token: float = Field(default=3, gt=0, allow_inf_nan=False)
+    # Credentials come only from the named environment variable; the endpoint is operator config.
+    summary_api_base: str = Field(default="https://api.deepseek.com", pattern=r"^https://")
+    summary_api_key_env: str = Field(default="DEEPSEEK_API_KEY", pattern=r"^[A-Z][A-Z0-9_]*$")
     summary_model: str = "deepseek-v4-flash"
+    summary_extra_body: dict[str, Any] = Field(default_factory=lambda: {"thinking": {"type": "disabled"}})
     summary_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     summary_max_tokens: int = Field(default=1500, ge=128)
     handoff_retry_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
