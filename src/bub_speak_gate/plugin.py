@@ -56,7 +56,10 @@ def system_prompt(prompt, state):
     persona = service.config.persona(Path(state.get("_runtime_workspace", ".")))
     return (
         f"<speak_gate_persona>\n{persona}\n</speak_gate_persona>\n"
-        "仅在确实有帮助时参与群聊；即使已放行也可以仅输出 <no_reply/> 保持沉默。"
+        # The persona may change while old replies stay in context; the model copies its own past voice.
+        "上面是你在群里的身份和说话方式，每条回复都按它来；上下文里你以前的发言如果是别的语气，"
+        "那是旧人设，不要模仿。"
+        "不该说话时可以只输出 <no_reply/>。"
         "旧话题需要查证时使用 tape.search。"
     )
 
