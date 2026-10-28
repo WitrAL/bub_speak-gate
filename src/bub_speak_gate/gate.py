@@ -1,0 +1,261 @@
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from weakref import WeakSet
+
+from bub.core.events import LLMCallDecision, RunFinished, StepStarted
+from bub_qq.outbound.send_flow import is_no_reply
+
+from .config import SpeakGateConfig
+from .jev import JevClient
+from .maintenance import Summarizer
+from .messages import estimate_tokens, group_messages, jev_message, quote_to_bot, text_parts
+
+TURN_KEY = "_speakgate_turn"
+
+
+@dataclass
+class GroupState:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: str | None = None
+    last_spoken: float = 0
+    last_handoff_attempt: float = 0
+
+
+@dataclass
+class Turn:
+    tape: Any
+    group_key: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    seen: set[str] = field(default_factory=set)
+    allowed: bool | None = None
+    direct: bool = False
+    reply_produced: bool = False
+    last_decision_id: str | None = None
+
+
+def is_group(state: dict) -> bool:
+    return isinstance(state.get("qq"), dict) and state["qq"].get("scope") == "group"
+
+
+class SpeakGate:
+    def __init__(self, config=None, jev=None, summarizer=None, clock=time.time):
+        self.config = config or SpeakGateConfig()
+        self.jev = jev or JevClient()
+        self.summarizer = summarizer or Summarizer()
+        self.clock = clock
+        self.groups: dict[str, GroupState] = {}
+        self.attached: WeakSet = WeakSet()
+
+    def attach(self, agent: Any) -> None:
+        if agent in self.attached:
+            return
+        # system_prompt is built before StepStarted, including on the first run.
+        # Public events expose the ACTIVE fork, never a guessed parent tape name.
+        agent.events.on(StepStarted, self.step_started)
+        agent.events.on(RunFinished, self.run_finished)
+        self.attached.add(agent)
+
+    def step_started(self, event: StepStarted) -> None:
+        if not is_group(event.state):
+            return
+        if TURN_KEY not in event.state:
+            workspace = str(event.state.get("_runtime_workspace", ""))
+            key = f"{workspace}|{event.state['qq']['group_openid']}"
+            event.state[TURN_KEY] = Turn(tape=event.tape, group_key=key)
+        else:
+            event.state[TURN_KEY].tape = event.tape
+
+    async def before(self, request, state: dict):
+        if not is_group(state):
+            return None
+        turn: Turn = state[TURN_KEY]
+        tape = turn.tape
+        group = state["qq"]["group_openid"]
+        entries = await tape.search(tape.query())
+        history = group_messages((e.payload for e in entries if e.kind == "message"), group)
+        incoming = group_messages(request.messages, group)
+        known = {m["message_id"] for m in history} | turn.seen
+        batch = [m for m in incoming if m["message_id"] not in known]
+        if not batch:
+            # Tool continuations must not be re-gated. No duplicate audit/cost events.
+            return None if turn.allowed is not False else LLMCallDecision.finish("<no_reply/>")
+
+        bot_texts = {
+            text.strip()
+            for e in entries
+            if e.kind == "message" and e.payload.get("role") == "assistant"
+            for text in text_parts(e.payload.get("content"))
+            if text.strip() and text.strip() != "<no_reply/>"
+        }
+        direct = any(m["was_mentioned"] or quote_to_bot(m, self.config.bot_names, bot_texts) for m in batch)
+        recent = {m["message_id"]: m for m in [*history, *incoming]}
+        recent_messages = list(recent.values())[-self.config.recent_messages :]
+        group_state = self.groups.setdefault(turn.group_key, GroupState())
+        async with group_state.lock:
+            # Recover cooldown after restart, from append-only events even before the last anchor.
+            for entry in entries:
+                if (
+                    entry.kind == "event"
+                    and entry.payload.get("name") == "speak_gate.spoken"
+                    and entry.payload.get("data", {}).get("group_key") == turn.group_key
+                ):
+                    group_state.last_spoken = max(
+                        group_state.last_spoken, entry.payload.get("data", {}).get("timestamp", 0)
+                    )
+            now = self.clock()
+            record = {
+                "schema_version": 1,
+                "decision_id": uuid.uuid4().hex,
+                "turn_id": turn.id,
+                "session_id": state.get("session_id"),
+                "group_openid": group,
+                "message_ids": [m["message_id"] for m in batch],
+                "message_count": len(batch),
+                "choice": "reply",
+                "confidence": None,
+                "score": None,
+                "allowed": True,
+                "jev_ms": 0.0,
+                "jev_called": False,
+                "jev_usage": {},
+                "direct": direct,
+                "reason": "direct" if direct else "ongoing_turn",
+            }
+            if direct:
+                turn.direct = True
+            elif turn.allowed is True:
+                # New steering messages can arrive within an already admitted tool loop.
+                # Count them, but don't abandon in-flight tools or unfinished answers.
+                pass
+            elif group_state.pending not in (None, turn.id) or (
+                group_state.last_spoken > 0 and now - group_state.last_spoken < self.config.cooldown
+            ):
+                record.update(choice="silent", allowed=False, reason="cooldown")
+            else:
+                started = time.perf_counter()
+                record["jev_called"] = True
+                try:
+                    async with asyncio.timeout(self.config.jev_timeout_seconds):
+                        verdict = await self.jev.decide(
+                            {
+                                "persona": self.config.persona(Path(state.get("_runtime_workspace", "."))),
+                                "recent_messages": [jev_message(m) for m in recent_messages],
+                                "current_message_ids": record["message_ids"],
+                            },
+                            self.config,
+                        )
+                    allowed = not (
+                        verdict.choice == "silent" and verdict.confidence >= self.config.confidence_threshold
+                    )
+                    record.update(
+                        choice=verdict.choice,
+                        confidence=verdict.confidence,
+                        score=verdict.score,
+                        allowed=allowed,
+                        reason="jev",
+                        jev_usage=verdict.usage,
+                        jev_model=verdict.model,
+                    )
+                except Exception as exc:
+                    # Never log exception messages/HTTP bodies: those can contain credentials/chat text.
+                    record.update(reason="jev_timeout" if isinstance(exc, TimeoutError) else "jev_error")
+                    record["error_type"] = type(exc).__name__
+                finally:
+                    record["jev_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            await tape.append_event("speak_gate.decision", record, context=False, run_id=request.run_id)
+            turn.seen.update(record["message_ids"])
+            turn.allowed = record["allowed"]
+            turn.last_decision_id = record["decision_id"]
+            if turn.allowed and not turn.direct:
+                group_state.pending = turn.id
+            return None if turn.allowed else LLMCallDecision.finish("<no_reply/>")
+
+    async def after(self, request, result, state: dict) -> None:
+        turn: Turn | None = state.get(TURN_KEY)
+        if turn is None:
+            return
+        await turn.tape.append_event(
+            "speak_gate.llm_call",
+            {
+                "turn_id": turn.id,
+                "decision_id": turn.last_decision_id,
+                "model": request.model,
+                "duration_ms": result.duration_ms,
+                "success": result.error is None,
+                "usage": result.usage or {},
+            },
+            context=False,
+            run_id=request.run_id,
+        )
+        if result.error is None and not result.tool_calls:
+            text = (result.text or "").strip()
+            turn.reply_produced = bool(text and not is_no_reply(text))
+
+    async def run_finished(self, event: RunFinished) -> None:
+        turn: Turn | None = event.state.get(TURN_KEY)
+        if turn is None:
+            return
+        group = self.groups.setdefault(turn.group_key, GroupState())
+        try:
+            async with group.lock:
+                if group.pending == turn.id:
+                    group.pending = None
+                if event.status == "ok" and turn.reply_produced and not turn.direct:
+                    group.last_spoken = self.clock()
+                    await event.tape.append_event(
+                        "speak_gate.spoken",
+                        {"turn_id": turn.id, "group_key": turn.group_key, "timestamp": group.last_spoken},
+                        context=False,
+                    )
+            # The recorder already committed every user message (including gated messages)
+            # to this fork. RunFinished is before fork merge, and has no pending tool pairs.
+            if event.status == "ok":
+                await self.handoff(event.tape, group)
+        finally:
+            event.state.pop(TURN_KEY, None)
+
+    async def handoff(self, tape, group: GroupState) -> None:
+        async with group.lock:
+            now = self.clock()
+            if (
+                group.last_handoff_attempt
+                and now - group.last_handoff_attempt < self.config.handoff_retry_seconds
+            ):
+                return
+            entries = await tape.search(tape.query())
+            anchor = max((i for i, e in enumerate(entries) if e.kind == "anchor"), default=-1)
+            phase = [
+                {"kind": e.kind, "payload": e.payload}
+                for e in entries[anchor + 1 :]
+                if e.kind in {"message", "tool_call", "tool_result"} and e.meta.get("context") is not False
+            ]
+            tokens = estimate_tokens(phase, self.config.token_bytes_per_token)
+            if tokens <= self.config.handoff_token_threshold:
+                return
+            group.last_handoff_attempt = now
+            if anchor >= 0:
+                phase.insert(0, {"kind": "previous_anchor", "payload": entries[anchor].payload})
+            try:
+                async with asyncio.timeout(self.config.summary_timeout_seconds):
+                    summary, usage = await self.summarizer.summarize(phase, self.config)
+                await tape.append_event(
+                    "speak_gate.summary_call", {"usage": usage, "success": True}, context=False
+                )
+                await tape.handoff(
+                    name=f"speak_gate/{uuid.uuid4().hex}",
+                    state={
+                        "summary": summary,
+                        "retrieval": "旧内容保留原始 tape；用 tape.search 找回。",
+                        "estimated_phase_tokens": tokens,
+                    },
+                )
+                group.last_handoff_attempt = 0
+            except Exception as exc:
+                # Failed summaries never create a replacement/empty anchor or discard history.
+                await tape.append_event(
+                    "speak_gate.summary_error", {"error_type": type(exc).__name__}, context=False
+                )

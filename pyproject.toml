@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bub-speak-gate"
+version = "0.1.0"
+description = "Tape-preserving QQ conversation gate for Bub and TypeSafe Jev"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+  "bub[app]>=0.6.0a3,<0.7",
+  "bub-qq>=0.4.0,<0.5",
+  "typesafe-sdk>=0.7.5,<0.8",
+  "httpx>=0.28,<1",
+]
+
+[project.entry-points.bub]
+speak_gate = "bub_speak_gate.plugin"
+
+[project.scripts]
+bub-speak-gate-stats = "bub_speak_gate.stats:main"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.11", "build>=1.2"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+

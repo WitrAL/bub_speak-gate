@@ -1,0 +1,36 @@
+from pathlib import Path
+
+import bub
+from pydantic import Field
+from pydantic_settings import SettingsConfigDict
+
+DEFAULT_PERSONA = "你是群聊中的友好助手，擅长 Python 和技术讨论。言简意赅，不抢话，不重复已有答案。"
+
+
+@bub.config(name="speakgate")
+class SpeakGateConfig(bub.Settings):
+    model_config = SettingsConfigDict(env_prefix="BUB_SPEAKGATE_", extra="forbid")
+
+    recent_messages: int = Field(default=20, ge=1, le=1000)
+    confidence_threshold: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
+    cooldown: float = Field(default=60, ge=0, allow_inf_nan=False)
+    persona_path: str = ""
+    bot_names: list[str] = Field(default_factory=list)
+    jev_model: str = "jev-latest"
+    jev_timeout_seconds: float = Field(default=3, gt=0, allow_inf_nan=False)
+    handoff_token_threshold: int = Field(default=30_000, ge=1)
+    token_bytes_per_token: float = Field(default=3, gt=0, allow_inf_nan=False)
+    summary_model: str = "deepseek-v4-flash"
+    summary_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    summary_max_tokens: int = Field(default=1500, ge=128)
+    handoff_retry_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
+    jev_input_usd_per_million: float = Field(default=0.042, ge=0, allow_inf_nan=False)
+    main_input_usd_per_million: float = Field(default=0.30, ge=0, allow_inf_nan=False)
+    main_cached_input_usd_per_million: float = Field(default=0.006, ge=0, allow_inf_nan=False)
+    main_output_usd_per_million: float = Field(default=1.20, ge=0, allow_inf_nan=False)
+
+    def persona(self, workspace: Path) -> str:
+        if not self.persona_path:
+            return DEFAULT_PERSONA
+        path = Path(self.persona_path).expanduser()
+        return (path if path.is_absolute() else workspace / path).read_text(encoding="utf-8")

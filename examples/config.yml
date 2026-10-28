@@ -1,0 +1,48 @@
+model: deepseek:deepseek-v4-flash
+providers:
+  deepseek:
+    type: openai
+    api_base: https://api.deepseek.com
+client_args:
+  api_format: chat
+completion_args:
+  reasoning_effort: none
+  extra_body:
+    thinking:
+      type: disabled
+max_tokens: 2048
+max_steps: 12
+model_timeout_seconds: 90
+enabled_channels: qq
+
+qq:
+  receive_mode: websocket
+  reply_mode: direct
+  group_wake: all
+  group_tool_policy: restricted
+  group_shell: deny
+  admin_users: "group:REPLACE_GROUP_OPENID:REPLACE_ADMIN_MEMBER_OPENID"
+  allow_groups: "REPLACE_GROUP_OPENID"
+  llm_rate_limit_per_minute: 0
+  inbound_images: "off"
+
+speakgate:
+  recent_messages: 20
+  confidence_threshold: 0.8
+  cooldown: 60
+  persona_path: persona.txt
+  bot_names: ["小布"]
+  jev_model: jev-latest
+  jev_timeout_seconds: 3
+  handoff_token_threshold: 30000
+  token_bytes_per_token: 3
+  summary_model: deepseek-v4-flash
+  summary_timeout_seconds: 60
+  summary_max_tokens: 1500
+  handoff_retry_seconds: 60
+  # USD / 1M tokens; configurable conservative peak-rate estimate, not an invoice.
+  jev_input_usd_per_million: 0.042
+  main_input_usd_per_million: 0.30
+  main_cached_input_usd_per_million: 0.006
+  main_output_usd_per_million: 1.20
+

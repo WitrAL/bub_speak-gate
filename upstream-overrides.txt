@@ -1,0 +1,7 @@
+# Bub main currently reports 0.5.x.dev despite exposing the 0.6 plugin API.
+# uv dependency overrides reconcile bub-qq's >=0.6 requirement with this verified tree.
+# These are source pins, not modifications to either upstream project.
+bub[app] @ git+https://github.com/bubbuild/bub.git@a3f62c23d2fbf1e71127cbd1c1597a338c8b2bd0
+bub-qq @ git+https://github.com/bubbuild/bub-contrib.git@f73f876bbd08a3a04371854912a7d0a8355dbe55#subdirectory=packages/bub-qq
+typesafe-sdk @ git+https://github.com/typesafe-ai/typesafe-sdk-python.git@f36e68549ceca3191e5791e5f99ea1baa1a258b5
+
