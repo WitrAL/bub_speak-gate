@@ -92,7 +92,8 @@ class ViorantJevClient:
         )
         for answer in (speak, relevance):
             if answer.get("status") != "ok":
-                raise ViorantError(f"{answer.get('tool')} status {answer.get('status')!r}")
+                status = answer.get("status")
+                raise ViorantError(f"{answer.get('tool')} status {status!r}", code="status_not_ok")
         usage = {
             key: speak.get("usage", {}).get(key, 0) + relevance.get("usage", {}).get(key, 0)
             for key in ("input_tokens", "output_tokens")

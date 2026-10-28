@@ -98,8 +98,9 @@ async def test_viorant_reinitialises_dropped_session(tmp_path):
 async def test_viorant_tool_failure_and_missing_login(tmp_path):
     server = FakeViorant(status="error")
     client, config = make_client(tmp_path, server, token("fresh"))
-    with pytest.raises(ViorantError, match="status"):
+    with pytest.raises(ViorantError, match="status") as error:
         await client.decide({}, config)
+    assert error.value.code == "status_not_ok"
     (tmp_path / "token.json").unlink()
     client.mcp.session = None
     with pytest.raises(ViorantError, match="login"):

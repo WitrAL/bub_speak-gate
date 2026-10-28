@@ -219,6 +219,8 @@ class SpeakGate:
                     # Never log exception messages/HTTP bodies: those can contain credentials/chat text.
                     record.update(reason="jev_timeout" if isinstance(exc, TimeoutError) else "jev_error")
                     record["error_type"] = type(exc).__name__
+                    if isinstance(getattr(exc, "code", None), str):
+                        record["error_code"] = exc.code
                 finally:
                     record["jev_ms"] = round((time.perf_counter() - started) * 1000, 3)
             await tape.append_event("speak_gate.decision", record, context=False, run_id=request.run_id)

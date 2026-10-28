@@ -109,7 +109,7 @@ Score 只记录用于分析，不额外添加 score 截断阈值。Jev Score API
 6. 每群一个异步锁和运行中的预约，防止并发轮次同时主动插话；被预约挡下的决策原因为 `reserved`。生成非空且非 `<no_reply/>` 的最终文本后，在 `RunFinished` 记录冷却时间；沉默、报错、取消释放预约。若某次运行的 `RunFinished` 始终未到，预约在 `reservation_timeout_seconds` 后失效，避免该群永久无法主动插话；代价是极端情况下旧运行仍在进行时新轮次也可能插话。冷却时间在每个群首次决策时从 tape 恢复一次，可跨重启。工具续轮若没有新的 QQ 消息，直接沿用本轮决定，不读取 tape。
 7. 已放行的同一工具循环不再重复问 Jev；期间流入的新 steering 消息仍单独记录决策事件，原因为 `ongoing_turn`，继续已有轮次，避免截断未完成的工具调用。新消息中有 @／机器人引用仍标记为直接触发。
 
-每次决策追加 `speak_gate.decision`，字段包括：`choice`、`confidence`、`score`、`allowed`、`jev_ms`、`reason`、`direct`、`message_count`、`message_ids`、`jev_usage`、`jev_model`、`decision_id`、`turn_id`。直接触发、冷却和 Jev 失败没有真实模型分数，`confidence`、`score` 为 `null`，不伪造数值。事件 `context=False`，不把审计内容塞回模型上下文。
+每次决策追加 `speak_gate.decision`，字段包括：`choice`、`confidence`、`score`、`allowed`、`jev_ms`、`reason`、`direct`、`message_count`、`message_ids`、`jev_usage`、`jev_model`、`decision_id`、`turn_id`。Jev 失败时另记 `error_type`，Viorant 后端还记 `error_code`（如 `rate_limited`、`low_balance`、`http_502`，固定标签，不含聊天内容）。直接触发、冷却和 Jev 失败没有真实模型分数，`confidence`、`score` 为 `null`，不伪造数值。事件 `context=False`，不把审计内容塞回模型上下文。
 
 实际完成/失败的主模型调用另记 `speak_gate.llm_call`（含 usage），因此一个放行轮次的多步工具调用不会被误算成一次；门控截断没有这个事件。`speak_gate.spoken` 恢复冷却；摘要单独计入 `speak_gate.summary_call`。`llm_rate_limit_per_minute: 0` 是推荐配置，避免另一个门控发通知影响群体验；若另一个插件随后截断，本包的 `allowed` 表示仅通过本门控，调用数仍按实际回调统计。
 

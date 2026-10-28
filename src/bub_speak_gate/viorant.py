@@ -24,7 +24,11 @@ DEFAULT_TOKEN_PATH = "~/.bub/viorant-token.json"
 
 
 class ViorantError(RuntimeError):
-    pass
+    """``code`` is a fixed label safe to log; the message may quote server text."""
+
+    def __init__(self, message: str, code: str = "error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class _Unauthorized(Exception):
@@ -34,7 +38,8 @@ class _Unauthorized(Exception):
 def _check(response: httpx.Response) -> None:
     if response.status_code == 401:
         raise _Unauthorized
-    response.raise_for_status()
+    if response.is_error:
+        raise ViorantError(f"HTTP {response.status_code}", code=f"http_{response.status_code}")
 
 
 def _expiry(data: dict[str, Any]) -> float:
@@ -50,7 +55,9 @@ class TokenStore:
         try:
             return json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise ViorantError("Viorant is not signed in; run `bub-speak-gate-viorant login`") from None
+            raise ViorantError(
+                "Viorant is not signed in; run `bub-speak-gate-viorant login`", code="not_signed_in"
+            ) from None
 
     def save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -78,13 +85,16 @@ async def _token_request(
         form["client_secret"] = client["client_secret"]
     response = await http.post(f"{ISSUER}/token", data=form)
     if response.status_code != 200:
-        raise ViorantError(f"Viorant token endpoint returned {response.status_code}: {response.text[:200]}")
+        raise ViorantError(
+            f"Viorant token endpoint returned {response.status_code}: {response.text[:200]}",
+            code=f"token_http_{response.status_code}",
+        )
     return response.json()
 
 
 async def _refresh(http: httpx.AsyncClient, data: dict[str, Any]) -> dict[str, Any]:
     if not data.get("refresh_token"):
-        raise ViorantError("Viorant token expired; run `bub-speak-gate-viorant login` again")
+        raise ViorantError("Viorant token expired; run `bub-speak-gate-viorant login` again", code="expired")
     fresh = await _token_request(
         http, data, {"grant_type": "refresh_token", "refresh_token": data["refresh_token"]}
     )
@@ -163,9 +173,9 @@ class ViorantMCP:
         for message in _messages(response):
             if message.get("id") == request_id:
                 if "error" in message:
-                    raise ViorantError(f"MCP error: {message['error']}")
+                    raise ViorantError(f"MCP error: {message['error']}", code="mcp_error")
                 return message["result"]
-        raise ViorantError("MCP response did not answer the request")
+        raise ViorantError("MCP response did not answer the request", code="no_response")
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.http is None:
@@ -186,13 +196,24 @@ class ViorantMCP:
                 if attempt:
                     break
                 token = await self.tokens.access_token(self.http, stale=token)
-        raise ViorantError("Viorant MCP request failed; if this persists, run `bub-speak-gate-viorant login`")
+        raise ViorantError(
+            "Viorant rejected a refreshed token; run `bub-speak-gate-viorant login`", code="unauthorized"
+        )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self.request("tools/call", {"name": name, "arguments": arguments})
         texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
         if result.get("isError"):
-            raise ViorantError(f"{name} failed: {' '.join(texts)[:300]}")
+            text = " ".join(texts)
+            lowered = text.lower()
+            code = (
+                "rate_limited"
+                if "limit" in lowered or "cap" in lowered
+                else "low_balance"
+                if "balance" in lowered or "top up" in lowered
+                else "tool_error"
+            )
+            raise ViorantError(f"{name} failed: {text[:300]}", code=code)
         if isinstance(result.get("structuredContent"), dict):
             return result["structuredContent"]
         return json.loads(texts[0])
