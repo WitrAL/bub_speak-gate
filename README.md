@@ -37,7 +37,7 @@ export BUB_QQ_APPID BUB_QQ_SECRET TYPESAFE_API_KEY DEEPSEEK_API_KEY
 
 密钥只从环境变量读取；不要放入 YAML、人设、源码或日志。Bub 会加载工作目录的 `.env`，因此实际部署也可由进程管理器注入环境变量。不要启用 SDK 的请求正文调试日志。当前插件配置没有 key 字段，传入未知字段会报错。DeepSeek 主模型读取 `DEEPSEEK_API_KEY` 或 `BUB_DEEPSEEK_API_KEY`；维护摘要读取 `summary_api_key_env` 指定的变量（及其 `BUB_` 前缀形式），默认同为 `DEEPSEEK_API_KEY`。Jev 默认使用官方 Python SDK 的 `TYPESAFE_API_KEY`。
 
-**中转与 Viorant**：主模型换中转时，在 `providers` 里加一个 OpenAI 兼容的 provider，key 放 `<PROVIDER>_API_KEY`；摘要同步设置 `summary_api_base`、`summary_api_key_env`、`summary_model`。Jev 也可用 [Viorant](https://docs.viorant.ai/connectors/jev.md) 托管的 MCP 服务（`jev_backend: viorant`）：先以运行用户执行一次 `bub-speak-gate-viorant login`（OAuth，token 存在 `viorant_token_path`，权限 600，自动续期），`bub-speak-gate-viorant tools` 可检查连通。Viorant 下 Choice 与 Score 是两次并发的工具调用，计费按两次的输入 token 之和；单次往返约 2 秒，`jev_timeout_seconds` 建议 8。
+**中转与 Viorant**：主模型换中转时，在 `providers` 里加一个 OpenAI 兼容的 provider，key 放 `<PROVIDER>_API_KEY`；摘要同步设置 `summary_api_base`、`summary_api_key_env`、`summary_model`。Jev 也可用 [Viorant](https://docs.viorant.ai/connectors/jev.md) 托管的 MCP 服务（`jev_backend: viorant`）：先以运行用户执行一次 `bub-speak-gate-viorant login`（OAuth，token 存在 `viorant_token_path`，权限 600，自动续期），`bub-speak-gate-viorant tools` 可检查连通。Viorant 下 Choice 与 Score 是两次并发的工具调用，计费按两次的输入 token 之和（`jev_relevance: false` 只调一次）；单次往返约 2 秒，`jev_timeout_seconds` 建议 8。
 
 配置中使用 `deepseek:deepseek-v4-flash`、OpenAI chat 格式和 `thinking.type: disabled`，同时设 `reasoning_effort: none`；HTTP mock 集成测试验证这两个开关实际进入请求。DeepSeek 官方目前保留 `deepseek-v4-flash` 名称，但服务端已把它路由到更新的 Flash 版本；本包保留你指定的模型 ID，具体服务版本由平台决定，见[官方模型表](https://api-docs.deepseek.com/quick_start/pricing/)。
 
@@ -73,6 +73,8 @@ export BUB_QQ_APPID BUB_QQ_SECRET TYPESAFE_API_KEY DEEPSEEK_API_KEY
 | `jev_backend` | `typesafe` | `typesafe` 官方 API；`viorant` 走 Viorant 托管的 MCP |
 | `jev_model` | `jev-latest` | Jev 模型名称，可改为固定版本（仅 `typesafe`） |
 | `viorant_token_path` | `~/.bub/viorant-token.json` | Viorant OAuth token 文件 |
+| `jev_relevance` | `true` | 是否同时问 Jev 相关度评分（只记录，不参与判断）；关掉后每次判断省一半 token |
+| `skip_media_only` | `false` | 整批只有表情/图片、又没人 @ 或回复机器人时，不问 Jev 直接静默（`media_only`） |
 | `jev_timeout_seconds` | `3` | 整次 Jev 判断的超时，禁用 SDK 自动重试 |
 | `handoff_token_threshold` | `30000` | 当前 anchor 后模型上下文条目的估算 token 上限 |
 | `token_bytes_per_token` | `3` | UTF-8 字节数 / 此值，向上取整；不是官方精确分词器 |

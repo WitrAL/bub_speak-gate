@@ -58,8 +58,10 @@ def token(access):
     return {"client_id": "c1", "access_token": access, "refresh_token": "r1", "expires_at": expires_at}
 
 
-def make_client(tmp_path, server, token_data):
-    config = SpeakGateConfig(jev_backend="viorant", viorant_token_path=str(tmp_path / "token.json"))
+def make_client(tmp_path, server, token_data, **settings):
+    config = SpeakGateConfig(
+        jev_backend="viorant", viorant_token_path=str(tmp_path / "token.json"), **settings
+    )
     TokenStore(config.viorant_token_path).save(token_data)
     client = jev_client(config)
     assert isinstance(client, ViorantJevClient)
@@ -100,9 +102,27 @@ async def test_viorant_tool_failure_and_missing_login(tmp_path):
     client, config = make_client(tmp_path, server, token("fresh"))
     with pytest.raises(ViorantError, match="status") as error:
         await client.decide({}, config)
-    assert error.value.code == "status_not_ok"
+    assert error.value.code == "status_error"
     (tmp_path / "token.json").unlink()
     client.mcp.session = None
     with pytest.raises(ViorantError, match="login"):
         await client.decide({}, config)
     await client.aclose()
+
+
+async def test_viorant_relevance_off_asks_only_choice(tmp_path):
+    server = FakeViorant()
+    client, config = make_client(tmp_path, server, token("fresh"), jev_relevance=False)
+    verdict = await client.decide({}, config)
+    await client.aclose()
+    assert [name for name, _ in server.calls] == ["jev_choice"]
+    assert (verdict.choice, verdict.score, verdict.usage["input_tokens"]) == ("silent", None, 300)
+
+
+async def test_viorant_status_code_is_a_safe_slug(tmp_path):
+    server = FakeViorant(status="Insufficient credits: <secret>")
+    client, config = make_client(tmp_path, server, token("fresh"), jev_relevance=False)
+    with pytest.raises(ViorantError) as error:
+        await client.decide({}, config)
+    await client.aclose()
+    assert error.value.code == "status_insufficient_credits_secret"

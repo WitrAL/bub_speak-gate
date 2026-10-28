@@ -36,6 +36,25 @@ async def test_silent_confidence(harness, confidence, blocked):
     assert event["score"] == 1 and event["allowed"] == (not blocked)
 
 
+@pytest.mark.parametrize(
+    "message,skipped",
+    [("", True), ('<faceType=6,faceId="0",ext="e30=">', True), ('<faceType=1,faceId="20"> 笑死', False)],
+)
+async def test_media_only_skips_jev(harness, message, skipped):
+    h = harness
+    h.gate.config.skip_media_only = True
+    result = await h.gate.before(request(payload(message=message)), h.state())
+    assert (result is not None) == skipped
+    assert h.jev.decide.await_count == (0 if skipped else 1)
+    assert (await h.events())[0]["reason"] == ("media_only" if skipped else "jev")
+
+
+async def test_media_only_still_answers_mentions(harness):
+    h = harness
+    h.gate.config.skip_media_only = True
+    assert await h.gate.before(request(payload(message="", mentioned=True)), h.state()) is None
+
+
 async def test_reply_always_allowed(harness):
     h = harness
     h.jev.decide.return_value = Verdict("reply", 1, 0)

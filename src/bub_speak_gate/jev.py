@@ -1,5 +1,6 @@
 import asyncio
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,7 +33,7 @@ RELEVANCE_CRITERIA = [
 class Verdict:
     choice: str
     confidence: float
-    score: float
+    score: float | None
     usage: dict[str, int] = field(default_factory=dict)
     model: str = ""
 
@@ -41,7 +42,7 @@ class Verdict:
             raise ValueError("Invalid Jev choice")
         if not math.isfinite(self.confidence) or not 0 <= self.confidence <= 1:
             raise ValueError("Invalid Jev confidence")
-        if not math.isfinite(self.score) or not 0 <= self.score <= 10:
+        if self.score is not None and (not math.isfinite(self.score) or not 0 <= self.score <= 10):
             raise ValueError("Invalid Jev relevance score")
 
 
@@ -54,18 +55,17 @@ class JevClient:
             timeout=config.jev_timeout_seconds,
             retry=RetryPolicy(max_retries=0),
         ) as client:
-            result = await client.system_one(
-                state=state,
-                questions={
-                    "speak": Choice(instructions=SPEAK_INSTRUCTIONS, criteria=SPEAK_CRITERIA),
-                    "relevance": Score(instructions=RELEVANCE_INSTRUCTIONS, criteria=RELEVANCE_CRITERIA),
-                },
-            )
+            questions = {"speak": Choice(instructions=SPEAK_INSTRUCTIONS, criteria=SPEAK_CRITERIA)}
+            if config.jev_relevance:
+                questions["relevance"] = Score(
+                    instructions=RELEVANCE_INSTRUCTIONS, criteria=RELEVANCE_CRITERIA
+                )
+            result = await client.system_one(state=state, questions=questions)
         answer = result.choices["speak"]
         return Verdict(
             choice=answer.choice,
             confidence=answer.confidence,
-            score=result.scores["relevance"].score * 2,
+            score=result.scores["relevance"].score * 2 if config.jev_relevance else None,
             usage={"input_tokens": result.usage.input_tokens, "output_tokens": result.usage.output_tokens},
             model=result.model,
         )
@@ -81,27 +81,34 @@ class ViorantJevClient:
         await self.mcp.aclose()
 
     async def decide(self, state: dict[str, Any], config: SpeakGateConfig) -> Verdict:
-        speak, relevance = await asyncio.gather(
+        calls = [
             self.mcp.call_tool(
                 "jev_choice", {"state": state, "instructions": SPEAK_INSTRUCTIONS, "criteria": SPEAK_CRITERIA}
-            ),
-            self.mcp.call_tool(
-                "jev_score",
-                {"state": state, "instructions": RELEVANCE_INSTRUCTIONS, "criteria": RELEVANCE_CRITERIA},
-            ),
-        )
-        for answer in (speak, relevance):
+            )
+        ]
+        if config.jev_relevance:
+            calls.append(
+                self.mcp.call_tool(
+                    "jev_score",
+                    {"state": state, "instructions": RELEVANCE_INSTRUCTIONS, "criteria": RELEVANCE_CRITERIA},
+                )
+            )
+        answers = await asyncio.gather(*calls)
+        for answer in answers:
             if answer.get("status") != "ok":
-                status = answer.get("status")
-                raise ViorantError(f"{answer.get('tool')} status {status!r}", code="status_not_ok")
+                status = str(answer.get("status"))
+                # The status is server text: keep a short slug, safe to log, of what Viorant reported.
+                slug = re.sub(r"[^a-z0-9]+", "_", status.lower()).strip("_")[:32] or "missing"
+                raise ViorantError(f"{answer.get('tool')} status {status!r}", code=f"status_{slug}")
+        speak = answers[0]
         usage = {
-            key: speak.get("usage", {}).get(key, 0) + relevance.get("usage", {}).get(key, 0)
+            key: sum(answer.get("usage", {}).get(key, 0) for answer in answers)
             for key in ("input_tokens", "output_tokens")
         }
         return Verdict(
             choice=speak["choice"],
             confidence=float(speak["confidence"]),
-            score=float(relevance["score"]) * 2,
+            score=float(answers[1]["score"]) * 2 if len(answers) > 1 else None,
             usage=usage,
             model=f"viorant/{speak.get('model', '')}",
         )

@@ -1,5 +1,6 @@
 import json
 import math
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -53,6 +54,14 @@ def quote_to_bot(message: dict[str, Any], names: list[str], bot_texts: set[str])
         if text and text in bot_texts:
             return True
     return False
+
+
+FACE = re.compile(r"<faceType=[^>]*>")
+
+
+def media_only(message: dict[str, Any]) -> bool:
+    """No words: an attachment or QQ sticker tags, with nothing else left once they are removed."""
+    return not FACE.sub("", str(message.get("message") or "")).strip()
 
 
 def jev_message(message: dict[str, Any]) -> dict[str, Any]:

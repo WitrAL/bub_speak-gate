@@ -14,7 +14,7 @@ from bub_qq.outbound.send_flow import is_no_reply
 from .config import SpeakGateConfig
 from .jev import jev_client
 from .maintenance import Summarizer
-from .messages import estimate_tokens, group_messages, jev_message, quote_to_bot, text_parts
+from .messages import estimate_tokens, group_messages, jev_message, media_only, quote_to_bot, text_parts
 
 TURN_KEY = "_speakgate_turn"
 ANCHOR_PREFIX = "speak_gate/"
@@ -190,6 +190,8 @@ class SpeakGate:
                 record.update(choice="silent", allowed=False, reason="reserved")
             elif group_state.last_spoken > 0 and now - group_state.last_spoken < self.config.cooldown:
                 record.update(choice="silent", allowed=False, reason="cooldown")
+            elif self.config.skip_media_only and all(media_only(m) for m in batch):
+                record.update(choice="silent", allowed=False, reason="media_only")
             else:
                 started = time.perf_counter()
                 record["jev_called"] = True

@@ -19,6 +19,10 @@ class SpeakGateConfig(bub.Settings):
     bot_names: list[str] = Field(default_factory=list)
     jev_backend: Literal["typesafe", "viorant"] = "typesafe"
     jev_model: str = "jev-latest"
+    # Off: ask Jev only whether to speak; the relevance score is logged, never used to gate.
+    jev_relevance: bool = True
+    # On: a batch of only stickers/images is muted without a Jev call, unless the bot is addressed.
+    skip_media_only: bool = False
     jev_timeout_seconds: float = Field(default=3, gt=0, allow_inf_nan=False)
     viorant_token_path: str = "~/.bub/viorant-token.json"
     handoff_token_threshold: int = Field(default=30_000, ge=1)

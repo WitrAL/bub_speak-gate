@@ -34,6 +34,8 @@ speakgate:
   bot_names: ["小布"]
   jev_backend: typesafe   # or viorant: Jev via Viorant MCP, see deploy/README.md
   jev_model: jev-latest
+  jev_relevance: true      # false: skip the relevance score, half the Jev cost
+  skip_media_only: false   # true: stickers/images alone never call Jev
   jev_timeout_seconds: 3
   handoff_token_threshold: 30000
   token_bytes_per_token: 3
