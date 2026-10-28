@@ -8,6 +8,23 @@
 - `TYPESAFE_API_KEY`、`DEEPSEEK_API_KEY`。
 - VPS 能访问 GitHub：依赖从固定的 git 提交安装。
 
+## 中国大陆 VPS 额外注意
+
+- **TypeSafe 封锁大陆 IP**：直连 `api.typesafe.ai` 返回 `451 Typesafe is not available in your region`。Jev 失败时插件按设计放行，门控形同虚设、费用上升。需要本机代理（如 mihomo），并安装 systemd drop-in：
+  ```bash
+  sudo mkdir -p /etc/systemd/system/bub-speak-gate.service.d
+  sudo cp /home/bub/app/deploy/proxy.conf /etc/systemd/system/bub-speak-gate.service.d/
+  sudo systemctl daemon-reload
+  ```
+  QQ 与 DeepSeek 由 `NO_PROXY` 保持直连。代理节点所在地区同样不能被 TypeSafe 封锁，可用 `curl -x http://127.0.0.1:7890 https://api.typesafe.ai` 检查：404 正常，451 说明该节点地区不可用。
+- **PyPI 很慢**：阿里云等国内机房访问 pypi.org 的 CDN 可能卡住十几分钟。给 bub 用户的 uv 设置镜像，写入 `~/.config/uv/uv.toml`：
+  ```toml
+  [[index]]
+  url = "https://mirrors.aliyun.com/pypi/simple/"
+  default = true
+  ```
+- **Jev 超时**：经代理的往返约 1 秒，`jev_timeout_seconds` 默认 3 秒。若决策中 `jev_timeout` 频繁出现，适当调大。
+
 ## 1. 获取代码并安装
 
 ```bash
